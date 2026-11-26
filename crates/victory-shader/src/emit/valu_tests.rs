@@ -2244,3 +2244,300 @@ fn rdna_forms_give_what_the_spelled_out_ones_give() {
         }
     }
 }
+
+// Synthetic regression fixtures adapted from adrianmjim's #352 probe (471e11b) and main #110.
+/// A compute program of `threads` lanes (console wave64 if `wave64`; thread
+/// id in v0, kept in v10 by `body`) with `body` between the descriptor load
+/// and the store of v0 at byte 4 * lane.
+fn build_group_cs(body: &[u32], wave64: bool, threads: u32) -> HostShader {
+    let mut words = Vec::new();
+    words.push(s_mov_b32(5, 0x80));
+    words.extend_from_slice(&s_load_dwordx4(8, 4));
+    words.extend_from_slice(body);
+    // v_lshlrev_b32 v9, 2, v10 (v10 = saved thread id): byte offset per lane
+    words.push(0x3412_1482);
+    // buffer_store_dword v0, v9, s[8:11], 0 offen
+    words.extend_from_slice(&[0x38 << 26 | 0x1C << 18 | 1 << 12, 0x80 << 24 | (8 >> 2) << 16 | 9]);
+    words.push(S_ENDPGM);
+    let code: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64,
+        vgprs: 16,
+        layout: vec![
+            RootParam {
+                root: RootType::Constants,
+                table_offset_dwords: 0,
+                sgprs: 4,
+                base_register: 0,
+                user_data: 0,
+                slot: 0,
+            },
+            RootParam {
+                root: RootType::Table,
+                table_offset_dwords: 0,
+                sgprs: 1,
+                base_register: 0,
+                user_data: 4,
+                slot: 1,
+            },
+        ],
+        used: vec![UsedResource {
+            kind: ResourceType::Uav,
+            root: RootType::Table,
+            table_offset_dwords: 0,
+            lower_bound: 0,
+            stride: 0,
+            dwords: 4,
+            user_data: 4,
+            slot: 1,
+        }],
+        io: StageIo::Cs(ComputeIo { rsrc2: 5 << 1, threads: [threads, 1, 1] }),
+        code,
+    };
+    let p = crate::spill::build(&native).expect("IR");
+
+    let st = structure::structure(&p).expect("structure");
+
+    let res = resource::track(
+        &p, &native.layout, native.stage, Some(&st)
+    ).expect("resources");
+
+    let io = io::raise(&p, &native).expect("IO");
+
+    let bytes = crate::dxbc::build(&[]);
+    let container = crate::Container::parse(&bytes)
+        .expect("container");
+
+    let previous = lower::TEST_HOST_WAVE.replace(Some(32));
+
+    let result = super::emit_with_retries(
+        &container, &native, &p, &st, &io, &res
+    );
+
+    lower::TEST_HOST_WAVE.set(previous);
+
+    let shader = result.expect("production emission");
+
+    if let Ok(mut v) = validator::Validator::load(
+        validator::Validator::default_path().as_deref()
+    ) {
+        v.validate(&mut shader.dxil.clone())
+            .expect("DXIL validation");
+
+        eprintln!("CPU PASS: DXIL validation");
+    } else {
+        eprintln!("CPU SKIP: DXIL validator unavailable");
+    }
+
+    shader
+}
+
+/// `PSV0`'s minimum and maximum wave lane counts.
+fn psv_wave_range(shader: &HostShader) -> (u32, u32) {
+    let c = crate::dxbc::Container::parse(&shader.dxil).unwrap();
+    let psv = c.part(crate::dxbc::FourCC::PSV0).unwrap().data;
+    let u = |at: usize| u32::from_le_bytes(psv[at..at + 4].try_into().unwrap());
+    (u(4 + 16), u(4 + 20))
+}
+
+/// Runs the synthetic shader on a physical Wave32-only adapter when available.
+fn run_lanes(shader: &HostShader) -> Option<Vec<u32>> {
+    use windows::Win32::Graphics::Direct3D12::{
+        D3D12_FEATURE_D3D12_OPTIONS1, D3D12_FEATURE_DATA_D3D12_OPTIONS1,
+    };
+
+    let _one = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+    if std::env::var("VICTORY_WARP").as_deref() == Ok("1") {
+        eprintln!("GPU SKIP: VICTORY_WARP=1 requests a software adapter");
+        return None;
+    }
+    let host = match Host::new(false) {
+        Ok(host) => host,
+        Err(error) => {
+            eprintln!("GPU SKIP: no available physical SM 6.6 adapter: {error}");
+            return None;
+        }
+    };
+    let name = host.adapter_name().expect("adapter name");
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: the output points to a feature structure of the specified size.
+    unsafe {
+        host.device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut waves).cast(),
+            std::mem::size_of_val(&waves) as u32,
+        )
+    }
+    .expect("query adapter wave capabilities");
+    let max_wave = waves.WaveLaneCountMax;
+    eprintln!("Adapter: {name}; max wave: {max_wave}; wave ops: {}", waves.WaveOps.as_bool());
+    if !waves.WaveOps.as_bool() || max_wave != 32 {
+        eprintln!("GPU SKIP: this correction targets physical adapters with max wave 32");
+        return None;
+    }
+    let (root, pso) = host.compute_pipeline(shader).expect("pipeline");
+    let ud = vec![0u32; shader.user_data_dwords().max(1) as usize];
+    let out = host
+        .dispatch(
+            &root,
+            &pso,
+            &Dispatch {
+                roots: vec![(0, Root::Constants(ud))],
+                views: &[View::RawUav(64)],
+                samplers: &[],
+                groups: [1, 1, 1],
+            },
+        )
+        .expect("dispatch");
+    Some(out[0][..64].to_vec())
+}
+
+const DIVERGENT_COUNT_W32: [u32; 12] = [
+    0x7E14_0300, // v_mov_b32 v10, v0
+    0x4A02_0081, // v_add_nc_u32 v1, 1, v0
+    0xBE82_0380, // s_mov_b32 s2, 0
+    0xBE86_0380, // s_mov_b32 s6, 0
+    0x8106_8106, // loop: s_add_u32 s6, s6, 1
+    0x4E02_0281, // v_subrev_nc_u32 v1, 1, v1
+    0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+    0x8802_026A, // s_or_b32 s2, vcc_lo, s2
+    0x8A7E_027E, // s_andn2_b32 exec_lo, exec_lo, s2
+    0xBF89_FFFA, // s_cbranch_execnz loop
+    0x887E_027E, // s_or_b32 exec_lo, exec_lo, s2
+    0x7E00_0206, // v_mov_b32 v0, s6
+];
+
+/// Main's `scalar_counted_in_a_wave32_divergent_loop_read_after_it` (c20a5d0).
+#[test]
+fn scalar_counted_in_a_wave32_divergent_loop_read_after_it() {
+    let shader = build_group_cs(&DIVERGENT_COUNT_W32, false, 64);
+    assert_eq!(psv_wave_range(&shader), (32, 32));
+    eprintln!("CPU PASS: expected PSV0 wave range");
+    let Some(got) = run_lanes(&shader) else { return };
+    assert!(
+        got[..32].iter().all(|&x| x == 32) && got[32..].iter().all(|&x| x == 64),
+        "iterations counted: {got:?}"
+    );
+    eprintln!("GPU PASS: all 64 readback dwords matched");
+}
+
+
+#[test]
+fn native_w32_control_nested() {
+    let body = [
+        0x7E14_0300, 0x3602_0083,
+        0x4A02_0281, 0x2C08_0084,
+        0x4A08_0881, 0xBE86_0380,
+        0xBE82_0380, 0xBE8C_0380,
+        0x7E06_0304, 0x8106_8106,
+        0x4E06_0681, 0x7D84_0680,
+        0x880C_0C6A, 0x8A7E_0C7E,
+        0xBF89_FFFA, 0x887E_0C7E,
+        0x4E02_0281, 0x7D84_0280,
+        0x8802_026A, 0x8A7E_027E,
+        0xBF89_FFF2, 0x887E_027E,
+        0x7E00_0206,
+    ];
+
+    let shader = build_group_cs(&body, false, 64);
+    assert_eq!(psv_wave_range(&shader), (32, 32));
+
+    eprintln!("CPU PASS: expected PSV0 wave range");
+    let Some(got) = run_lanes(&shader) else { return };
+    eprintln!("Nested wave32 readback: {got:?}");
+
+    assert_eq!(&got[..32], &[8u32; 32]);
+    assert_eq!(&got[32..], &[16u32; 32]);
+    eprintln!("GPU PASS: all 64 readback dwords matched");
+}
+
+#[test]
+fn native_w32_control_vector_only() {
+    let body = [
+        0x7E14_0300,
+        0x4A02_0081,
+        0x7E16_0280,
+        0xBE82_0380,
+        0x4A16_1681,
+        0x4E02_0281,
+        0x7D84_0280,
+        0x8802_026A,
+        0x8A7E_027E,
+        0xBF89_FFFA,
+        0x887E_027E,
+        0x7E00_030B,
+    ];
+
+    let shader = build_group_cs(&body, false, 64);
+    assert_eq!(psv_wave_range(&shader), (0, u32::MAX));
+
+    eprintln!("CPU PASS: expected PSV0 wave range");
+    let Some(got) = run_lanes(&shader) else { return };
+    let expected: Vec<u32> = (1..=64).collect();
+
+    eprintln!("Vector-only readback: {got:?}");
+    assert_eq!(got, expected);
+    eprintln!("GPU PASS: all 64 readback dwords matched");
+}
+
+#[test]
+fn native_w32_control_uniform_exit() {
+    let body = [
+        0x7E14_0300,
+        0xBE86_0380,
+        0x8106_8106,
+        0xBF0A_8406,
+        0xBF85_FFFD,
+        0x7E00_0206,
+    ];
+
+    let shader = build_group_cs(&body, false, 64);
+    assert_eq!(psv_wave_range(&shader), (0, u32::MAX));
+
+    eprintln!("CPU PASS: expected PSV0 wave range");
+    let Some(got) = run_lanes(&shader) else { return };
+    eprintln!("Uniform-loop readback: {got:?}");
+
+    assert_eq!(got, vec![4u32; 64]);
+    eprintln!("GPU PASS: all 64 readback dwords matched");
+}
+
+#[test]
+fn native_w32_control_excludes_other_group_sizes() {
+    for threads in [32, 128] {
+        let shader = build_group_cs(&DIVERGENT_COUNT_W32, false, threads);
+        assert_eq!(psv_wave_range(&shader), (0, u32::MAX), "group size {threads}");
+    }
+    eprintln!("CPU PASS: the synchronized route excludes groups of 32 and 128 threads");
+}
+
+#[test]
+fn native_w32_control_shared_scalar_and_lane_local_vector() {
+    let body = [
+        0x7E14_0300, // v_mov_b32 v10, v0
+        0x4A02_0081, // v_add_nc_u32 v1, 1, v0
+        0x7E16_0280, // v_mov_b32 v11, 0
+        0xBE82_0380, // s_mov_b32 s2, 0
+        0xBE86_0387, // s_mov_b32 s6, 7
+        0x8106_8306, // loop: s6 += 3
+        0x4A16_1681, // v_add_nc_u32 v11, 1, v11
+        0x4E02_0281, // v_subrev_nc_u32 v1, 1, v1
+        0x7D84_0280, // v_cmp_eq_u32 vcc, 0, v1
+        0x8802_026A, // s_or_b32 s2, vcc_lo, s2
+        0x8A7E_027E, // s_andn2_b32 exec_lo, exec_lo, s2
+        0xBF89_FFF9, // s_cbranch_execnz loop
+        0x887E_027E, // s_or_b32 exec_lo, exec_lo, s2
+        0x4A00_1606, // v0 = v11 + s6
+    ];
+    let shader = build_group_cs(&body, false, 64);
+    assert_eq!(psv_wave_range(&shader), (32, 32));
+    eprintln!("CPU PASS: expected PSV0 wave range");
+    let Some(got) = run_lanes(&shader) else { return };
+    let expected: Vec<u32> = (1..=64)
+        .map(|t| 7 + 3 * (if t <= 32 { 32 } else { 64 }) + t)
+        .collect();
+    eprintln!("Mixed scalar/vector readback: {got:?}");
+    assert_eq!(got, expected);
+    eprintln!("GPU PASS: all 64 readback dwords matched");
+}
