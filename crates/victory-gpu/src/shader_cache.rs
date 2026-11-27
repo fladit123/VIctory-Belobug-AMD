@@ -87,6 +87,10 @@ fn build() -> [u8; 32] {
     // The view heap's null slot differs by host GPU: a translation cached
     // without the clamp must not be served (`host_settings` below).
     crate::descriptor::host::probe_view_limit();
+    build_with_host_settings()
+}
+
+fn build_with_host_settings() -> [u8; 32] {
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
         let limit = victory_shader::emit::loop_limit();
@@ -151,7 +155,14 @@ fn build() -> [u8; 32] {
 
 /// What tells one set of translations from another ([`build`]).
 pub(crate) fn translation() -> [u8; 32] {
-    build()
+    for_host(build)
+}
+
+/// The cache key and the converter must see capabilities from the same
+/// device. The scope still honours a worker's explicit width override.
+fn for_host<T>(work: impl FnOnce() -> T) -> T {
+    let caps = crate::host::host().and_then(|host| host.fixed_wave_caps);
+    victory_shader::emit::with_device_wave_caps(caps, work)
 }
 
 /// Puts the translation of `container` into the cache before any title asks
@@ -159,13 +170,8 @@ pub(crate) fn translation() -> [u8; 32] {
 /// not translate. The host is opened first, as a run does: what the card
 /// can do decides the form of some programs.
 pub fn precompile(container: &[u8]) -> Result<bool, String> {
-    let _ = crate::host::host();
     let misses = MISSES.load(Ordering::Relaxed);
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, true)?,
-        None => translate(container)?,
-    };
+    translate_for_host(container, true)?;
     // (Counts other threads' misses too: the caller only adds them up.)
     Ok(MISSES.load(Ordering::Relaxed) == misses)
 }
@@ -173,11 +179,17 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
-    let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
-    match CACHE.get() {
-        Some(cache) => cached(cache, &build(), container, translate, refresh_in_runs()),
-        None => translate(container),
-    }
+    translate_for_host(container, refresh_in_runs())
+}
+
+fn translate_for_host(container: &[u8], refresh: bool) -> Result<HostShader, String> {
+    for_host(|| {
+        let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
+        match CACHE.get() {
+            Some(cache) => cached(cache, &build(), container, translate, refresh),
+            None => translate(container),
+        }
+    })
 }
 
 /// The cache entry's converter: the build and the container in, the
@@ -520,6 +532,45 @@ mod tests {
         // Failures are not stored.
         let fail = |_: &[u8]| Err::<HostShader, _>("unsupported".to_owned());
         assert!(cached(&cache, &build, b"other", fail, false).is_err());
+    }
+
+    #[test]
+    fn device_wave_ranges_partition_the_persistent_shader_cache() {
+        use victory_shader::emit::{FixedWaveCaps, with_device_wave_caps};
+
+        let dir = tempfile::tempdir().unwrap();
+        let container = b"one synthetic container";
+        let conversions = AtomicU64::new(0);
+        let entry = |caps, bytes: &'static [u8]| {
+            let cache = Cache::open(dir.path()).unwrap();
+            with_device_wave_caps(caps, || {
+                let key = build_with_host_settings();
+                let mut expected = shader();
+                expected.dxil = bytes.to_vec();
+                let convert = |_: &[u8]| {
+                    conversions.fetch_add(1, Ordering::Relaxed);
+                    Ok(expected.clone())
+                };
+                let actual = cached(&cache, &key, container, convert, false).expect("cached shader");
+                assert_eq!(actual, expected);
+                key
+            })
+        };
+        let both = FixedWaveCaps::from_d3d12(32, 64, true, 0x66);
+        let only_64 = FixedWaveCaps::from_d3d12(64, 64, true, 0x66);
+        let first = entry(both, b"WaveSize(32)");
+        let second = entry(only_64, b"fallback for a 64-lane-only adapter");
+        assert_ne!(first, second);
+        assert_eq!(entry(both, b"WaveSize(32)"), first);
+        assert_eq!(entry(only_64, b"fallback for a 64-lane-only adapter"), second);
+
+        victory_shader::emit::set_thread_max_wave(Some(64));
+        let overridden = entry(both, b"width hint without measured capabilities");
+        assert_eq!(entry(None, b"width hint without measured capabilities"), overridden);
+        victory_shader::emit::set_thread_max_wave(None);
+        assert_ne!(overridden, first);
+        assert_ne!(overridden, second);
+        assert_eq!(conversions.load(Ordering::Relaxed), 3);
     }
 
     fn walk(dir: &std::path::Path) -> Vec<PathBuf> {

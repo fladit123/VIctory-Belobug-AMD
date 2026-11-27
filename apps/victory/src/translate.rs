@@ -324,9 +324,13 @@ pub fn run(
                                 .then(|| Host::new(false).ok().map(|h| (h, host::stub_ps())))
                                 .flatten(),
                         };
-                        while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
-                            translate(job, entry.path(), &seen, &mut t, &mut checks);
-                        }
+                        let caps = checks.host.as_ref()
+                            .and_then(|(h, _)| host::fixed_wave_caps(&h.device));
+                        emit::with_device_wave_caps(caps, || {
+                            while let Some(job) = jobs.get(next.fetch_add(1, Ordering::Relaxed)) {
+                                translate(job, entry.path(), &seen, &mut t, &mut checks);
+                            }
+                        });
                         lock(&total).merge(t);
                     });
                 }

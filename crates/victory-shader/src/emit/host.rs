@@ -100,6 +100,36 @@ fn shader_model(device: &ID3D12Device) -> windows::core::Result<D3D_SHADER_MODEL
     Ok(sm.HighestShaderModel)
 }
 
+fn wave_options(device: &ID3D12Device) -> Option<D3D12_FEATURE_DATA_D3D12_OPTIONS1> {
+    let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+    // SAFETY: a feature structure of the requested type and size.
+    unsafe {
+        device.CheckFeatureSupport(
+            D3D12_FEATURE_D3D12_OPTIONS1,
+            (&raw mut waves).cast(),
+            size_of_val(&waves) as u32,
+        )
+    }
+    .ok()?;
+    Some(waves)
+}
+
+/// Query fixed compute wave sizes on the same physical device that builds
+/// the pipeline. A failed query or a software adapter cannot select the route.
+pub fn fixed_wave_caps(device: &ID3D12Device) -> Option<super::FixedWaveCaps> {
+    if software(&adapter_desc(device).ok()?) {
+        return None;
+    }
+    let waves = wave_options(device)?;
+    let model = shader_model(device).ok()?;
+    super::FixedWaveCaps::from_d3d12(
+        waves.WaveLaneCountMin,
+        waves.WaveLaneCountMax,
+        waves.WaveOps.as_bool(),
+        model.0 as u32,
+    )
+}
+
 /// Create the device used by the runtime and offline pipeline checks.
 /// An explicit DXGI index or name in `VICTORY_D3D12_ADAPTER` takes priority.
 /// Otherwise prefer a high-performance SM 6.6 adapter, then try DXGI's
@@ -219,16 +249,7 @@ impl Host {
     /// The maximum wave size and whether the adapter is AMD RDNA, for
     /// offline shader translation followed by host pipeline creation.
     pub fn translation_caps(&self) -> Option<(u32, bool)> {
-        let mut waves = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
-        // SAFETY: a feature structure of the requested type and size.
-        unsafe {
-            self.device.CheckFeatureSupport(
-                D3D12_FEATURE_D3D12_OPTIONS1,
-                (&raw mut waves).cast(),
-                size_of_val(&waves) as u32,
-            )
-        }
-        .ok()?;
+        let waves = wave_options(&self.device)?;
         let rdna = waves.WaveLaneCountMin == 32
             && waves.WaveLaneCountMax == 64
             && adapter_desc(&self.device).is_ok_and(|desc| desc.VendorId == 0x1002);

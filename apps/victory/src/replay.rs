@@ -465,6 +465,8 @@ fn retranslate(folder: &std::path::Path, into: &std::path::Path, view_limit: u32
         }
     }
     println!("{} containers not found", missing.len());
+    // File-only translation uses a width hint. It has no target D3D12 device
+    // and therefore cannot opt into the fixed native scalar-wave route.
     victory_shader::emit::set_host_max_wave(64);
     victory_shader::emit::set_host_rdna(true);
     victory_shader::emit::set_view_heap_limit(view_limit);

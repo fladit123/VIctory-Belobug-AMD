@@ -118,7 +118,10 @@ use crate::{ShaderError, io, ir, resource, structure};
 
 pub use bitcode::census;
 pub use sampler::StaticSampler;
-pub use lower::{host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave};
+pub use lower::{
+    FixedWaveCaps, host_settings, set_host_max_wave, set_host_rdna, set_thread_max_wave,
+    with_device_wave_caps,
+};
 pub use rect::rect_list_gs;
 pub use shader::{
     MEMORY_FAULTS, MEMORY_PAGES, MEMORY_READ_ONLY, ROOT_CBV_SPACE, SAMPLER_SPACE, SLOT_FAULTS, SLOT_MEMORY, SLOT_STRIDES,
@@ -293,10 +296,9 @@ pub fn translation_fingerprint() -> Vec<u8> {
         }
         out.push(0);
     }
-    out.extend_from_slice(&lower::host_max_wave().to_le_bytes());
-    out.extend_from_slice(&lower::host_rdna().to_le_bytes());
-    out.extend_from_slice(&shader::view_heap_limit().to_le_bytes());
-    out.extend_from_slice(&shader::raw_views().to_le_bytes());
+    for value in host_settings() {
+        out.extend_from_slice(&value.to_le_bytes());
+    }
     out.extend_from_slice(&loop_limit().to_le_bytes());
     out.push(group_sync());
     out.extend_from_slice(&shader_opt().to_le_bytes());
@@ -471,21 +473,19 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
-    // On a host that runs the console wave whole (64 lanes) the group is one
-    // host wave: the latches taken by the whole wave need no group vote. A
-    // console wave32 program is declared WaveSize(32) on either host, so each
-    // console wave is one host wave and votes on its own.
-    let whole_wave = lower::host_max_wave() >= 64;
-    if (lower::host_max_wave() == 32 || whole_wave)
-        && st.wide.is_empty()
-        && matches!(native.io, crate::native::StageIo::Cs(cs)
-            if cs.threads.iter().product::<u32>() == 64 && cs.lds_bytes() == 0)
+    let split = native.wave64 && lower::host_max_wave() == 32;
+    let width = if native.wave64 { 64 } else { 32 };
+    let native_wave = lower::fixed_wave_caps().is_some_and(|caps| caps.supports(width));
+    if st.wide.is_empty()
+        && matches!(native.io, crate::native::StageIo::Cs(cs) if cs.lds_bytes() == 0
+            && (split && cs.threads.iter().product::<u32>() == 64
+                || native_wave && cs.threads == [64, 1, 1]))
         && !crate::spill::is_spilled(native)
         && res.waterfall.compares.is_empty()
     {
         let wide = lower::scalar_loop_latches(p, st);
         if !wide.is_empty() {
-            if native.wave64 && !whole_wave && group_sync() == 0 {
+            if split && group_sync() == 0 {
                 return Err(ShaderError::Unsupported {
                     offset: 0,
                     what: "a divergent loop's scalar result without group synchronization",
@@ -493,7 +493,7 @@ pub fn emit(
             }
             let st = structure::structure_wide(p, &wide)?;
             let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
-            // This route needs the exact group vote. Per-lane and local-wave
+            // This route needs the exact wave vote. Per-lane and local-wave
             // retries would lose the scalar state that selected it.
             return emit_program(c, native, p, &st, io, &res).map(|(shader, _)| shader);
         }

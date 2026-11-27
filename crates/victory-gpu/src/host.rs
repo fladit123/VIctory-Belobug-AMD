@@ -38,6 +38,7 @@ const RTV_RING: u32 = 1024;
 
 pub(crate) struct Host {
     pub(crate) device: ID3D12Device,
+    pub(crate) fixed_wave_caps: Option<victory_shader::emit::FixedWaveCaps>,
     queue: ID3D12CommandQueue,
     fence: ID3D12Fence,
     /// The last value signalled on `fence`, behind the submission lock.
@@ -1104,6 +1105,7 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         Ok(Host {
+            fixed_wave_caps: victory_shader::emit::host::fixed_wave_caps(&device),
             device,
             queue,
             fence,

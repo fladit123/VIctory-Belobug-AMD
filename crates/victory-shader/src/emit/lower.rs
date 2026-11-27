@@ -1638,11 +1638,16 @@ fn own_bits_on() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
 }
 
-/// What the translator was told of the host, for a cache's key: the widest
-/// wave, the view heap's limit, where the raw twins of its views start, and
-/// what it writes for the console's own hardware.
-pub fn host_settings() -> [u32; 4] {
-    [host_max_wave(), super::shader::view_heap_limit(), super::shader::raw_views(), host_rdna()]
+/// Effective host settings for translation and cache identity. A zero
+/// fixed-wave minimum means no device capability can select the native route.
+pub fn host_settings() -> [u32; 5] {
+    [
+        host_max_wave(),
+        super::shader::view_heap_limit(),
+        super::shader::raw_views(),
+        host_rdna(),
+        fixed_wave_caps().map_or(0, |caps| caps.min),
+    ]
 }
 
 static HOST_RDNA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -1709,18 +1714,64 @@ pub(super) fn with_mask_ops_on_numbers<R>(translate: impl FnOnce() -> R) -> R {
 pub(super) fn host_max_wave() -> u32 {
     THREAD_MAX_WAVE
         .get()
+        .or_else(|| DEVICE_WAVE_CAPS.get().map(|caps| caps.max))
         .unwrap_or_else(|| HOST_MAX_WAVE.load(std::sync::atomic::Ordering::Relaxed))
 }
 
 thread_local! {
     pub(super) static THREAD_MAX_WAVE: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
+    static DEVICE_WAVE_CAPS: std::cell::Cell<Option<FixedWaveCaps>> = const { std::cell::Cell::new(None) };
+}
+
+/// A device's fixed-wave capability after checking D3D12 WaveOps and SM 6.6.
+#[derive(Clone, Copy, Debug)]
+pub struct FixedWaveCaps {
+    min: u32,
+    max: u32,
+}
+
+impl FixedWaveCaps {
+    pub fn from_d3d12(min: u32, max: u32, wave_ops: bool, shader_model: u32) -> Option<Self> {
+        (wave_ops
+            && shader_model >= 0x66
+            && min >= 4
+            && max <= 128
+            && min <= max
+            && min.is_power_of_two()
+            && max.is_power_of_two())
+        .then_some(Self { min, max })
+    }
+
+    pub fn supports(self, width: u32) -> bool {
+        width.is_power_of_two() && (self.min..=self.max).contains(&width)
+    }
+}
+
+/// Use capabilities queried on the device that will consume the shader.
+/// Scope the cache lookup and emission together on the calling worker.
+pub fn with_device_wave_caps<R>(caps: Option<FixedWaveCaps>, work: impl FnOnce() -> R) -> R {
+    struct Restore(Option<FixedWaveCaps>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            DEVICE_WAVE_CAPS.set(self.0);
+        }
+    }
+    let _restore = Restore(DEVICE_WAVE_CAPS.replace(caps));
+    work()
+}
+
+pub(super) fn fixed_wave_caps() -> Option<FixedWaveCaps> {
+    if THREAD_MAX_WAVE.get().is_some() {
+        return None;
+    }
+    DEVICE_WAVE_CAPS.get()
 }
 
 #[cfg(all(test, windows))]
 pub(super) use THREAD_MAX_WAVE as TEST_HOST_WAVE;
 
-/// Override the detected wave width for the current translation worker.
-/// `None` follows the host, including an adapter first opened by that worker.
+/// Override the detected wave width for this worker, suppressing the fixed
+/// device-wave capability. `None` follows the host.
 pub fn set_thread_max_wave(lanes: Option<u32>) {
     THREAD_MAX_WAVE.set(lanes);
 }
